@@ -1,5 +1,12 @@
 # Avance – 24 de noviembre de 2026
 
+> **Nota de actualización (30 de noviembre de 2026).** Este es el avance entregado el 24 de noviembre y se conserva como se entregó. Cambios posteriores, desarrollados en `parcial2_nqs.ipynb`:
+> - La demanda ya no usa la hora pico calculada (07:15–08:15). Usa tres **franjas pico**: mañana 06–08, mediodía 12–14 y tarde 18–20. Los bloques A, B y C se resuelven sobre la franja de la mañana, y la sección 11 compara las tres. La tarde resultó ser la franja más congestionada.
+> - Se analiza qué **día de la semana** es más conveniente por ruta y franja, y se agrega una **simulación visual** de los buses.
+> - **Estación temporalmente cerrada (SENA):** se modelan dos casos, sin SENA (red actual) y con SENA reabierta (demanda estimada con datos de noviembre de 2023).
+> - Los parámetros sin dato público (costo por bus-hora, valor del tiempo, hacinamiento, etc.) tienen valores con su justificación en `supuestos.md`, pero siguen marcados como PROVISIONAL hasta que el grupo los valide.
+
+
 **Escenario elegido:** 1. TransMilenio y SITP en el corredor de la NQS con lluvia.
 **Pregunta de planeación:** ¿qué servicios (corrientes y expresos) operar en la NQS, con qué paradas, para minimizar el costo de operación más el tiempo de los usuarios, y cómo cambia esa decisión cuando llueve?
 

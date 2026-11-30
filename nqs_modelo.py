@@ -13,6 +13,7 @@ Requiere haber corrido preparar_datos.py (genera datos/nqs_red.csv).
 from __future__ import annotations
 
 import csv
+import json
 import heapq
 import math
 import time
@@ -53,7 +54,49 @@ class Red:
         return len(self.codigos)
 
 
-def cargar_red() -> Red:
+SENA = "07009"
+VECINAS_SENA = ("07113", "07008")   # Santa Isabel y Calle 30 Sur
+
+
+def indice(red: Red, codigo: str) -> int:
+    """Posicion de una estacion en la red a partir de su codigo (ej. "07000" = Portal Sur)."""
+    return red.codigos.index(codigo)
+
+
+def _haversine_km(lat1, lon1, lat2, lon2):
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    a = (math.sin((p2 - p1) / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2)
+    return 2 * 6371.0 * math.asin(math.sqrt(a))
+
+
+def _participacion_sena() -> dict:
+    """Fraccion de las salidas de SENA + Santa Isabel + Calle 30 Sur que corresponde a SENA
+    en cada intervalo de 15 min (dia habil, noviembre de 2023, cuando SENA operaba)."""
+    with open(BASE / "sena_participacion.csv", encoding="utf-8") as fh:
+        return {r["intervalo"]: float(r["participacion"]) for r in csv.DictReader(fh)}
+
+
+def repartir_sena(demanda: dict, codigos: list[str]) -> dict:
+    """Escenario con SENA abierta: le devuelve a SENA su parte historica de la demanda
+    que en 2024 absorbieron sus vecinas. El total de la zona se conserva."""
+    part = _participacion_sena()
+    k, a, b = codigos.index(SENA), codigos.index(VECINAS_SENA[0]), codigos.index(VECINAS_SENA[1])
+    salida = {}
+    for h, arr in demanda.items():
+        arr = arr.copy()
+        s = part.get(h, 0.0)
+        zona = arr[a] + arr[b] + arr[k]
+        arr[k] = s * zona
+        arr[a] *= (1 - s)
+        arr[b] *= (1 - s)
+        salida[h] = arr
+    return salida
+
+
+def cargar_red(incluir_sena: bool = False) -> Red:
+    """Red NQS. incluir_sena=True agrega SENA (cerrada en 2024) entre Santa Isabel y
+    Calle 30 Sur, con coordenadas oficiales y demanda estimada (repartir_sena)."""
     with open(BASE / "nqs_red.csv", encoding="utf-8") as fh:
         filas = list(csv.DictReader(fh))
     codigos = [f["codigo"] for f in filas]
@@ -62,13 +105,27 @@ def cargar_red() -> Red:
         cab = next(lector)
         assert cab[1:] == codigos, "el orden de estaciones no coincide"
         dem = {r[0]: np.array([float(x) for x in r[1:]]) for r in lector}
-    return Red(
-        codigos=codigos,
-        nombres=[f["nombre"] for f in filas],
-        km=np.array([float(f["km_acum"]) for f in filas]),
-        salidas_dia=np.array([float(f["salidas_dia_habil"]) for f in filas]),
-        demanda_15=dem,
-    )
+    nombres = [f["nombre"] for f in filas]
+    lat = [float(f["lat"]) for f in filas]
+    lon = [float(f["lon"]) for f in filas]
+    salidas_dia = [float(f["salidas_dia_habil"]) for f in filas]
+    if incluir_sena:
+        gj = json.loads((BASE / "geo" / "estaciones_troncales.geojson").read_text(encoding="utf8"))
+        p = next(f["properties"] for f in gj["features"] if str(f["properties"]["num_est"]) == SENA)
+        pos = codigos.index(VECINAS_SENA[0]) + 1
+        codigos.insert(pos, SENA)
+        nombres.insert(pos, p["nom_est"])
+        lat.insert(pos, p["latitud"])
+        lon.insert(pos, p["longitud"])
+        salidas_dia.insert(pos, 0.0)
+        dem = {h: np.insert(arr, pos, 0.0) for h, arr in dem.items()}
+        dem = repartir_sena(dem, codigos)
+        salidas_dia = list(sum(dem.values()))
+    km = [0.0]
+    for i in range(1, len(codigos)):
+        km.append(km[-1] + _haversine_km(lat[i - 1], lon[i - 1], lat[i], lon[i]))
+    return Red(codigos=codigos, nombres=nombres, km=np.array(km),
+               salidas_dia=np.array(salidas_dia), demanda_15=dem)
 
 
 def participacion_nqs(red: Red) -> float:
@@ -88,32 +145,41 @@ def participacion_nqs(red: Red) -> float:
     return float(red.salidas_dia.sum() / total)
 
 
+FRANJAS = {"mañana": ("06:00", "08:00"), "mediodía": ("12:00", "14:00"), "tarde": ("18:00", "20:00")}
+ESPEJO = {"mañana": "tarde", "mediodía": "mediodía", "tarde": "mañana"}
+
+
 def ventana_pico(red: Red, manana: bool = True) -> list[str]:
-    """Cuatro intervalos consecutivos con mas salidas en el corredor."""
-    horas = sorted(red.demanda_15)
-    tot = [red.demanda_15[h].sum() for h in horas]
-    mejor, k_mejor = -1.0, 0
-    for k in range(len(horas) - 3):
-        if (horas[k] < "12:00") != manana:
-            continue
-        s = sum(tot[k:k + 4])
-        if s > mejor:
-            mejor, k_mejor = s, k
-    return horas[k_mejor:k_mejor + 4]
+    """Intervalos de 15 min de la franja pico de la manana (06-08) o de la tarde (18-20)."""
+    return intervalos_franja(red.demanda_15, "mañana" if manana else "tarde")
 
 
-def construir_od(red: Red, beta: float | None = None, iteraciones: int = 200) -> np.ndarray:
-    """Matriz OD de la hora pico de la manana (pax/h).
+def intervalos_franja(demanda: dict, franja: str) -> list[str]:
+    ini, fin = FRANJAS[franja]
+    return [h for h in sorted(demanda) if ini <= h < fin]
 
-    Destinos D_j: salidas en la hora pico de la manana.
-    Origenes O_i: salidas en la hora pico de la tarde (simetria del viaje de regreso),
-    escaladas para que sum(O) = sum(D). Distribucion doblemente acotada (Furness)
-    con disuasion exp(-beta * distancia).
+
+def salidas_por_hora(demanda: dict, franja: str) -> np.ndarray:
+    """Salidas promedio por hora de cada estacion dentro de la franja."""
+    horas = intervalos_franja(demanda, franja)
+    return sum(demanda[h] for h in horas) * 4.0 / len(horas)
+
+
+def construir_od(red: Red, beta: float | None = None, iteraciones: int = 200,
+                 franja: str = "mañana", demanda: dict | None = None) -> np.ndarray:
+    """Matriz OD promedio por hora de una franja pico (pax/h).
+
+    Franjas: manana 06-08, mediodia 12-14, tarde 18-20.
+    Destinos D_j: salidas por hora en la franja.
+    Origenes O_i: salidas por hora en la franja espejo (manana <-> tarde, por la
+    simetria del viaje de ida y regreso; el mediodia es su propio espejo), escaladas
+    para que sum(O) = sum(D). Distribucion doblemente acotada (Furness) con
+    disuasion exp(-beta * distancia). demanda permite usar otro tipo de dia.
     """
     beta = PARAMS["beta"] if beta is None else beta
-    am, pm = ventana_pico(red, True), ventana_pico(red, False)
-    D = sum(red.demanda_15[h] for h in am)
-    O = sum(red.demanda_15[h] for h in pm)
+    demanda = red.demanda_15 if demanda is None else demanda
+    D = salidas_por_hora(demanda, franja)
+    O = salidas_por_hora(demanda, ESPEJO[franja])
     O = O * D.sum() / O.sum()
     dist = np.abs(red.km[:, None] - red.km[None, :])
     F = np.exp(-beta * dist)
@@ -157,8 +223,8 @@ def _completar(red: Red, s: Servicio, lluvia: float) -> Servicio:
     return s
 
 
-TERMINALES_NORTE = (0, 6, 10)    # La Castellana, U. Nacional, Ricaurte
-TERMINALES_SUR = (21, 26)         # Portal Sur, San Mateo
+TERMINALES_NORTE = ("07101", "07107", "07111")   # La Castellana, U. Nacional, Ricaurte
+TERMINALES_SUR = ("07000", "07503")               # Portal Sur, San Mateo
 PARADAS_K = (2, 4, 6, 8)
 
 
@@ -168,6 +234,8 @@ def patrones_candidatos(red: Red, od: np.ndarray, cerradas: frozenset[int] = fro
     abiertas = [i for i in range(red.n) if i not in cerradas]
     pats = {"Corriente": tuple(abiertas)}
     flujo = od.sum(axis=0) + od.sum(axis=1)          # pax que suben o bajan
+    norte = [indice(red, c) if isinstance(c, str) else c for c in norte]
+    sur = [indice(red, c) if isinstance(c, str) else c for c in sur]
     for a in norte:
         for b in sur:
             if a in cerradas or b in cerradas:
@@ -724,3 +792,376 @@ def redistribuir_od(od: np.ndarray, cerradas) -> np.ndarray:
         od[:, c] = 0.0
     np.fill_diagonal(od, 0.0)
     return od
+
+
+# ------------------------------------------------- Dias de la semana
+DIAS_SEMANA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+FESTIVOS_NOV_2024 = {4, 11}
+
+
+def tipo_dia(dia: int) -> str:
+    """Noviembre de 2024 empieza en viernes; el 4 y el 11 son festivos."""
+    return "Festivo" if dia in FESTIVOS_NOV_2024 else DIAS_SEMANA[(dia + 3) % 7]
+
+
+def demanda_por_tipo_dia(red: Red) -> tuple[dict, dict]:
+    """Salidas promedio por intervalo de 15 min para cada tipo de dia.
+
+    Devuelve ({tipo: {intervalo: array por estacion}}, {tipo: numero de dias}).
+    """
+    pos = {c: k for k, c in enumerate(red.codigos)}
+    fusiones = {"57503": "07503"}
+    acum: dict = {}
+    with open(BASE / "salidas" / "salidas_troncal_nov2024.csv", encoding="cp1252", newline="") as fh:
+        filas = list(csv.reader(fh, delimiter=";"))
+    for r in filas[1:]:
+        if len(r) < 36 or not r[1]:
+            continue
+        codigo = r[1].split(")")[0].strip("( ")
+        codigo = fusiones.get(codigo, codigo)
+        if codigo not in pos:
+            continue
+        for dia, col in zip(range(1, 31), range(5, 35)):
+            v = r[col].strip()
+            if not v.replace(".", "", 1).isdigit():
+                continue
+            serie = acum.setdefault(dia, {}).setdefault(r[4], np.zeros(red.n))
+            serie[pos[codigo]] += float(v)
+    dias_por_tipo: dict = {}
+    for dia in acum:
+        dias_por_tipo.setdefault(tipo_dia(dia), []).append(dia)
+    salida = {}
+    for tipo, dias in dias_por_tipo.items():
+        horas = sorted({h for d in dias for h in acum[d]})
+        salida[tipo] = {h: sum(acum[d].get(h, np.zeros(red.n)) for d in dias) / len(dias) for h in horas}
+        if SENA in red.codigos:
+            salida[tipo] = repartir_sena(salida[tipo], red.codigos)
+    return salida, {t: len(d) for t, d in dias_por_tipo.items()}
+
+
+# ------------------------------------------------- Simulacion de buses
+@dataclass
+class ResultadoSimulacion:
+    cuadros: list                   # (minuto, buses[(km, sentido, ocupacion, corriente)], colas por estacion)
+    tiempos_par: dict               # (o, d) -> [suma de tiempos (min), pasajeros, suma de tiempos percibidos]
+    espera_total: float             # minutos-pasajero esperando (de los que abordaron)
+    abordados: float
+    rezagados: float                # pasajeros que no cupieron en el primer bus que les servia
+    ocupacion_max: float
+    reloj_inicio: str
+    llegadas: float = 0.0           # pasajeros que llegaron durante la ventana
+
+    @property
+    def pct_rezagados(self) -> float:
+        return self.rezagados / max(self.llegadas, 1e-9)
+
+    @property
+    def espera_media_min(self) -> float:
+        return self.espera_total / max(self.abordados, 1e-9)
+
+    def tiempo_medio_par(self, o: int, d: int) -> float:
+        suma, n, _ = self.tiempos_par.get((o, d), (0.0, 0.0, 0.0))
+        return suma / n if n > 1e-9 else math.nan
+
+    def tiempo_percibido_par(self, o: int, d: int) -> float:
+        """Espera + tiempo en el bus ponderado por hacinamiento (1 + kappa rho^2), como en el Bloque B."""
+        _, n, perc = self.tiempos_par.get((o, d), (0.0, 0.0, 0.0))
+        return perc / n if n > 1e-9 else math.nan
+
+
+def simular_corredor(red: Red, od: np.ndarray, servicios: list[Servicio], lluvia: float = 0.0,
+                     minutos: int = 120, calentamiento: int = 30, drenaje: int = 60, dt: float = 0.25,
+                     flota_fija: bool = False, cada: float = 2.0, semilla: int = 0,
+                     reloj_inicio: str = "06:00", umbral_min: float = 5.0) -> ResultadoSimulacion:
+    """Simulacion de eventos discretos (paso fijo) del corredor con los servicios elegidos.
+
+    - Los pasajeros llegan de forma continua (flujo) segun la matriz OD (pax/h) y hacen
+      cola por destino en su estacion.
+    - Cada servicio despacha buses desde ambas terminales cada 60/f minutos.
+    - Los buses avanzan a v_c/(1+lluvia), paran tau minutos en sus paradas, bajan a
+      quienes llegan y suben a quienes van a una de sus paradas siguientes (primero en
+      llegar, primero en subir) hasta llenar la capacidad Q.
+    - Eleccion del pasajero: solo sube a servicios "atractivos", cuyo tiempo en vehiculo
+      no supera en mas de umbral_min minutos al del servicio mas rapido para su viaje
+      (quien va de Portal Sur a U. Nacional espera el expreso en vez de tomar el corriente).
+    - flota_fija=True: con lluvia la flota no crece, asi que el intervalo entre buses
+      se alarga en la misma proporcion que el ciclo.
+    Las metricas cuentan solo a los pasajeros que llegan durante la ventana [0, minutos).
+    La simulacion sigue drenaje minutos mas (con llegadas) para que terminen su viaje.
+    """
+    import random
+
+    rng = random.Random(semilla)
+    Q = PARAMS["Q"]
+    vel = PARAMS["v_c"] / 60.0 / (1.0 + lluvia)
+    tau = PARAMS["tau_min"]
+    n = red.n
+    fin = minutos + drenaje
+    tiempos_srv = {}
+    for k, s in enumerate(servicios):
+        for o in s.paradas:
+            for d in s.paradas:
+                if o != d:
+                    tiempos_srv[(k, o, d)] = tiempo_en_vehiculo_h(red, s, o, d, lluvia) * 60.0
+    mejor = {}
+    for (k, o, d), tv in tiempos_srv.items():
+        mejor[(o, d)] = min(mejor.get((o, d), math.inf), tv)
+    atractivo = {key for key, tv in tiempos_srv.items() if tv <= mejor[(key[1], key[2])] + umbral_min}
+
+    def en_ventana(t_llegada):
+        return 0 <= t_llegada < minutos
+
+    colas = [[[] for _ in range(n)] for _ in range(n)]
+    salidas = []
+    for k, s in enumerate(servicios):
+        intervalo = 60.0 / s.f
+        if flota_fija and lluvia:
+            seco = _completar(red, Servicio(s.nombre, s.paradas, s.f, s.patron, s.corriente), 0.0)
+            intervalo *= s.T_ciclo_h / seco.T_ciclo_h
+        for sentido in (1, -1):
+            t = -calentamiento - rng.uniform(0, intervalo)
+            while t < fin:
+                salidas.append((t, k, sentido))
+                t += intervalo
+    salidas.sort()
+    buses, sig_salida = [], 0
+    tiempos_par: dict = {}
+    espera_total = abordados = rezagados = llegadas = 0.0
+    ocup_max = 0.0
+    cuadros = []
+    proximo_cuadro = 0.0
+    t = -float(calentamiento)
+    acumulado = np.zeros((n, n))
+    tasa = od / 60.0
+    while t < fin:
+        acumulado += tasa * dt
+        if abs(t - round(t)) < 1e-9:
+            for o in range(n):
+                for d in range(n):
+                    if acumulado[o, d] > 1e-9:
+                        colas[o][d].append([t, acumulado[o, d], False])
+                        if en_ventana(t):
+                            llegadas += acumulado[o, d]
+            acumulado[:] = 0.0
+        while sig_salida < len(salidas) and salidas[sig_salida][0] <= t:
+            _, k, sentido = salidas[sig_salida]
+            sig_salida += 1
+            paradas = list(servicios[k].paradas) if sentido == 1 else list(servicios[k].paradas)[::-1]
+            buses.append({"k": k, "paradas": paradas, "idx": 0, "km": red.km[paradas[0]],
+                          "parado": tau, "carga": [], "pax": 0.0, "llego": False})
+        vivos = []
+        for b in buses:
+            if b["parado"] > 0:
+                if not b["llego"]:
+                    b["llego"] = True
+                    e = b["paradas"][b["idx"]]
+                    quedan = []
+                    for grupo in b["carga"]:
+                        if grupo[0] == e:
+                            if en_ventana(grupo[2]):
+                                par = tiempos_par.setdefault((grupo[3], e), [0.0, 0.0, 0.0])
+                                espera_g, viaje_g = grupo[4] - grupo[2], t - grupo[4]
+                                par[0] += (t - grupo[2]) * grupo[1]
+                                par[1] += grupo[1]
+                                par[2] += (espera_g + viaje_g * (1 + PARAMS["kappa"] * grupo[5] ** 2)) * grupo[1]
+                            b["pax"] -= grupo[1]
+                        else:
+                            quedan.append(grupo)
+                    b["carga"] = quedan
+                    for d in b["paradas"][b["idx"] + 1:]:
+                        if (b["k"], e, d) not in atractivo:
+                            continue
+                        cola = colas[e][d]
+                        while cola:
+                            libre = Q - b["pax"]
+                            if libre <= 1e-9:
+                                for g in cola:
+                                    if en_ventana(g[0]) and not g[2]:
+                                        rezagados += g[1]
+                                        g[2] = True
+                                break
+                            g = cola[0]
+                            sube = min(libre, g[1])
+                            if en_ventana(g[0]):
+                                espera_total += (t - g[0]) * sube
+                                abordados += sube
+                            b["carga"].append([d, sube, g[0], e, t, 0.0])
+                            b["pax"] += sube
+                            g[1] -= sube
+                            if g[1] <= 1e-9:
+                                cola.pop(0)
+                    for grupo in b["carga"]:
+                        if grupo[4] == t:
+                            grupo[5] = b["pax"] / Q
+                    ocup_max = max(ocup_max, b["pax"] / Q)
+                b["parado"] -= dt
+                if b["parado"] <= 0 and b["idx"] == len(b["paradas"]) - 1:
+                    continue
+                vivos.append(b)
+                continue
+            destino = red.km[b["paradas"][b["idx"] + 1]]
+            paso = vel * dt
+            if abs(destino - b["km"]) <= paso:
+                b["km"] = destino
+                b["idx"] += 1
+                b["parado"] = tau
+                b["llego"] = False
+            else:
+                b["km"] += paso if destino > b["km"] else -paso
+            vivos.append(b)
+        buses = vivos
+        if 0 <= t < minutos and t >= proximo_cuadro - 1e-9:
+            cuadros.append((t, [(b["km"], 1 if b["paradas"][-1] > b["paradas"][0] else -1,
+                                 b["pax"] / Q, servicios[b["k"]].corriente) for b in buses],
+                            np.array([sum(g[1] for d in range(n) for g in colas[o][d]) for o in range(n)])))
+            proximo_cuadro += cada
+        t = round(t + dt, 6)
+    return ResultadoSimulacion(cuadros, tiempos_par, espera_total, abordados, rezagados, ocup_max,
+                               reloj_inicio, llegadas)
+
+
+def reloj(inicio: str, minutos: float) -> str:
+    h, m = map(int, inicio.split(":"))
+    total = h * 60 + m + int(minutos)
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+NOMBRES_CORTOS = {
+    "07101": "La Castellana", "07102": "Calle 75", "07103": "Av. Chile", "07104": "7 de Agosto",
+    "07105": "Movistar Arena", "07106": "Campín", "07107": "U. Nacional", "07108": "Av. El Dorado",
+    "07109": "CAD", "07110": "Paloquemao", "07111": "Ricaurte", "07112": "Comuneros",
+    "07113": "Santa Isabel", "07009": "SENA", "07008": "Calle 30 Sur", "07007": "Calle 38A Sur",
+    "07006": "Gral. Santander", "07005": "Alquería", "07004": "Venecia", "07003": "Sevillana",
+    "07002": "Madelena", "07001": "Perdomo", "07000": "Portal Sur", "07010": "Bosa",
+    "07506": "La Despensa", "07505": "León XIII", "07504": "Terreros", "07503": "San Mateo",
+}
+
+
+def nombre_corto(red: Red, i: int) -> str:
+    return NOMBRES_CORTOS.get(red.codigos[i], red.nombres[i])
+
+
+def animar_simulaciones(red: Red, simulaciones: list, titulos: list, lluvia: list | None = None,
+                        intervalo_ms: int = 220, dpi: int = 70):
+    """Animacion del corredor: una fila por simulacion.
+
+    La via troncal se dibuja como una calzada con dos carriles y las estaciones en el
+    separador central (como en TransMilenio). Buses: triangulos en el sentido de marcha,
+    con color segun la ocupacion; los expresos llevan borde dorado. Barras sobre
+    la via: pasajeros esperando en cada estacion. lluvia=[False, True] dibuja lluvia en
+    los paneles que la tengan.
+    """
+    import matplotlib
+    import matplotlib.pyplot as plt
+    from matplotlib import animation, colors
+    from matplotlib.collections import LineCollection
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import FancyBboxPatch
+
+    plt.rcParams["animation.embed_limit"] = 60
+    plt.rcParams["animation.frame_format"] = "jpeg"
+    lluvia = lluvia or [False] * len(simulaciones)
+    filas = len(simulaciones)
+    fondo, via, texto_suave = "#f4f6fa", "#3a3f4a", "#5b6478"
+    fig = plt.figure(figsize=(13, 4.1 * filas + 1.0), dpi=dpi, facecolor=fondo)
+    rejilla = fig.add_gridspec(filas + 1, 1, height_ratios=[1] * filas + [0.07], hspace=0.42,
+                               left=0.02, right=0.98, top=0.93, bottom=0.06)
+    mapa_bus = matplotlib.colormaps["RdYlGn_r"]
+    mapa_cola = matplotlib.colormaps["Blues"]
+    norma = colors.Normalize(0, 1)
+    km = red.km
+    x0, x1 = -1.0, km[-1] + 1.0
+    cola_max = max(max(c[2].max() for c in sim.cuadros) for sim in simulaciones)
+    escala = 1.45 / max(cola_max, 1.0)
+    destacados = {"07101", "07107", "07111", "07000", "07503"}
+    corte = (km[indice(red, "07111")] + km[indice(red, "07112")]) / 2
+    azar = np.random.default_rng(7)
+    paneles = []
+    for f, (sim, titulo, llueve) in enumerate(zip(simulaciones, titulos, lluvia)):
+        ax = fig.add_subplot(rejilla[f])
+        ax.set_xlim(x0, x1)
+        ax.set_ylim(-1.75, 2.75)
+        ax.axis("off")
+        ax.add_patch(FancyBboxPatch((x0, -1.7), corte - x0, 4.4, boxstyle="round,pad=0,rounding_size=0.3",
+                                    fc="#e8eef8", ec="none", zorder=0))
+        ax.add_patch(FancyBboxPatch((corte, -1.7), x1 - corte, 4.4, boxstyle="round,pad=0,rounding_size=0.3",
+                                    fc="#f8efe8", ec="none", zorder=0))
+        ax.text((x0 + corte) / 2, 2.52, "Zona E · NQS Central", ha="center", fontsize=9, color=texto_suave)
+        ax.text((corte + x1) / 2, 2.52, "Zona G · NQS Sur", ha="center", fontsize=9, color=texto_suave)
+        ax.add_patch(FancyBboxPatch((x0 + 0.35, -0.55), x1 - x0 - 0.7, 1.1,
+                                    boxstyle="round,pad=0,rounding_size=0.3", fc=via, ec="none", zorder=1))
+        ax.plot([x0 + 0.5, x1 - 0.5], [0, 0], color="#f2c94c", lw=1.1, ls=(0, (5, 5)), zorder=2)
+        ax.text(x0 + 0.55, 0.27, "◀ norte", fontsize=7, color="#c9ced8", va="center", zorder=2)
+        ax.text(x1 - 0.55, -0.27, "sur ▶", fontsize=7, color="#c9ced8", va="center", ha="right", zorder=2)
+        for i in range(red.n):
+            grande = red.codigos[i] in destacados
+            ax.add_patch(FancyBboxPatch((km[i] - 0.13, -0.09), 0.26, 0.18, boxstyle="round,pad=0,rounding_size=0.05",
+                                        fc="white", ec="#9aa3b5", lw=0.6, zorder=3))
+            ax.text(km[i], -0.68, nombre_corto(red, i), rotation=50, ha="right", va="top",
+                    fontsize=7.4 if grande else 6.6, color="#1f2633" if grande else texto_suave,
+                    fontweight="bold" if grande else "normal", zorder=3)
+        barras = ax.bar(km, np.zeros(red.n), width=0.3, bottom=0.68, color=mapa_cola(0.5), ec="none", zorder=2)
+        etiquetas = [ax.text(0, 0, "", fontsize=7, ha="center", va="bottom", color="#1d4f91", zorder=4)
+                     for _ in range(3)]
+        marcadores = {}
+        for sentido, marca, y in ((-1, "<", 0.27), (1, ">", -0.27)):
+            for corr in (True, False):
+                marcadores[(sentido, corr)] = ax.scatter(
+                    [], [], marker=marca, s=120 if corr else 135, zorder=5,
+                    edgecolors="#1b1f27" if corr else "#f2c94c", linewidths=0.7 if corr else 1.6)
+        ax.text(x0 + 0.1, 3.05, titulo, fontsize=11, fontweight="bold", color="#1f2633", va="bottom")
+        reloj_txt = ax.text(x1 - 0.1, 3.05, "", fontsize=16, fontweight="bold", color="#1f2633",
+                            ha="right", va="bottom")
+        kpi_txt = ax.text(x1 - 0.1, 2.83, "", fontsize=8.5, color=texto_suave, ha="right", va="bottom")
+        gotas = None
+        if llueve:
+            gotas = LineCollection([[(x0, 2.6), (x0 - 0.1, 2.36)]], linewidths=0.9, zorder=6)
+            gotas.set_color("#5f8fcf")
+            gotas.set_alpha(0.5)
+            ax.add_collection(gotas)
+        paneles.append((sim, barras, etiquetas, marcadores, reloj_txt, kpi_txt, gotas))
+    cax = fig.add_subplot(rejilla[-1])
+    barra = fig.colorbar(matplotlib.cm.ScalarMappable(norma, mapa_bus), cax=cax, orientation="horizontal")
+    barra.set_label("ocupación del bus  (0 = vacío · 1 = lleno)", fontsize=9, color=texto_suave)
+    barra.outline.set_visible(False)
+    leyenda = [Line2D([], [], marker=">", ls="", ms=10, mfc="#9fd17a", mec="#1b1f27", label="bus corriente"),
+               Line2D([], [], marker=">", ls="", ms=11, mfc="#9fd17a", mec="#f2c94c", mew=1.8, label="bus expreso (borde dorado)"),
+               Line2D([], [], marker="s", ls="", ms=8, mfc=mapa_cola(0.5), mec="none", label="pasajeros esperando")]
+    ley = fig.legend(handles=leyenda, loc="upper center", ncol=3, frameon=False, fontsize=9,
+                     bbox_to_anchor=(0.5, 0.995))
+    for t in ley.get_texts():
+        t.set_color(texto_suave)
+    cuadros = min(len(p[0].cuadros) for p in paneles)
+
+    def dibujar(i):
+        for sim, barras, etiquetas, marcadores, reloj_txt, kpi_txt, gotas in paneles:
+            t, buses, colas = sim.cuadros[i]
+            for barra, h in zip(barras, colas):
+                barra.set_height(h * escala)
+                barra.set_color(mapa_cola(0.35 + 0.6 * min(h / max(cola_max, 1.0), 1.0)))
+            top = np.argsort(colas)[::-1][:3]
+            for etq, k in zip(etiquetas, top):
+                if colas[k] >= 50:
+                    etq.set_position((km[k], 0.7 + colas[k] * escala))
+                    etq.set_text(f"{colas[k]:,.0f}")
+                else:
+                    etq.set_text("")
+            for (sentido, corr), sc in marcadores.items():
+                sel = [b for b in buses if b[1] == sentido and b[3] == corr]
+                y = 0.27 if sentido == -1 else -0.27
+                sc.set_offsets(np.array([[b[0], y] for b in sel]).reshape(-1, 2))
+                if sel:
+                    sc.set_facecolor(mapa_bus(norma([b[2] for b in sel])))
+            ocup = np.mean([b[2] for b in buses]) if buses else 0.0
+            reloj_txt.set_text(reloj(sim.reloj_inicio, t))
+            kpi_txt.set_text(f"buses en vía: {len(buses)}   ·   esperando: {colas.sum():,.0f} pax   ·   "
+                             f"ocupación media: {ocup:.0%}")
+            if gotas is not None:
+                xs = azar.uniform(x0, x1, 170)
+                ys = azar.uniform(-1.6, 2.7, 170)
+                gotas.set_segments([[(x, y), (x - 0.1, y - 0.24)] for x, y in zip(xs, ys)])
+        return []
+
+    anim = animation.FuncAnimation(fig, dibujar, frames=cuadros, interval=intervalo_ms, blit=False)
+    plt.close(fig)
+    return anim

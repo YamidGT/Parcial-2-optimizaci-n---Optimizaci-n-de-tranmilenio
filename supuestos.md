@@ -7,7 +7,7 @@ Cada fila dice de dónde sale el valor o por qué se asume. Las filas marcadas *
 |---|---|---|
 | S1 | La red es un corredor lineal de 27 estaciones: La Castellana → Ricaurte (zona E, 11) y Comuneros → San Mateo (zona G, 16). Longitud del eje: 21,6 km. | PDF del parcial pide las líneas E y G. Orden norte→sur por coordenadas de `estaciones_troncales.geojson`. |
 | S2 | Tygua–San José y Guatoque–Veraguas quedan fuera del eje. | Están en el ramal de la Carrera 10 (trazado TZ007), no sobre la NQS. Verificar en el mapa oficial vigente. |
-| S3 | SENA se excluye de la red base. | Figura cerrada en el Informe #99 (trimestre II de 2026) y no aparece en las salidas de noviembre de 2024. |
+| S3 | Dos casos para la estación temporalmente cerrada de la NQS (SENA). **Caso actual (por defecto):** SENA excluida. **Caso con SENA:** se agrega entre Santa Isabel y Calle 30 Sur con sus coordenadas oficiales; su demanda en cada intervalo de 15 min es su participación histórica en la zona (SENA / (SENA + Santa Isabel + Calle 30 Sur), día hábil de noviembre de 2023, ~12,7 %), y esa cantidad se descuenta de las dos vecinas. | SENA figura cerrada en el Informe #99 y no aparece en las salidas de noviembre de 2024; sí aparece en noviembre de 2023 (`datos/salidas/salidas_troncal_nov2023.csv`). Se supone que sus usuarios se fueron a las vecinas mientras estuvo cerrada y volverían al reabrir. Es la única estación cerrada sobre la NQS; las demás del informe están en otras troncales. |
 | S4 | "Ampliación San Mateo" (57503) se suma a San Mateo (07503). | Es la misma terminal ampliada. Se suman sus salidas. |
 | S5 | Distancia entre estaciones = distancia haversine entre coordenadas. | Aproxima el trazado; el error es pequeño en tramos casi rectos. |
 
@@ -16,8 +16,8 @@ Cada fila dice de dónde sale el valor o por qué se asume. Las filas marcadas *
 |---|---|---|
 | D1 | Demanda por estación = salidas promedio de día hábil por intervalo de 15 min (noviembre de 2024). | `salidas_troncal_nov2024.csv`. Es el dato oficial más cercano a afluencia. Es de hace dos años; se declara. |
 | D2 | Día hábil: se excluyen sábados, domingos y los festivos del 4 y 11 de noviembre de 2024 (19 días). | Calendario de festivos de Colombia. |
-| D3 | Matriz origen-destino de la hora pico de la mañana (07:15–08:15). Destinos = salidas en ese pico. Orígenes = salidas en el pico de la tarde (18:30–19:30), por simetría del viaje de regreso. Distribución gravitacional doblemente acotada (Furness). Resultado: 33.373 viajes/h. | Las salidas muestran dirección: pico de la mañana al norte y centro (07:00 a 07:45), pico de la tarde al sur (17:45 a 18:45). |
-| D4 | Hora pico de cada estación = mayor suma de 4 intervalos consecutivos. | Definido en `preparar_datos.py`. |
+| D3 | Franjas pico: mañana 06–08, mediodía 12–14 y tarde 18–20. Para cada franja, la matriz origen-destino es un promedio por hora. Destinos = salidas por hora en la franja. Orígenes = salidas por hora en la franja espejo (mañana ↔ tarde, por la simetría del viaje de ida y regreso; el mediodía es su propio espejo). Distribución gravitacional doblemente acotada (Furness). Los bloques A, B y C usan la franja de la mañana. | Franjas definidas por el grupo como las de mayor congestión. Las salidas muestran dirección: en la mañana hacia el norte y el centro, en la tarde hacia el sur. |
+| D4 | Tipos de día: noviembre de 2024 empieza en viernes. Se promedian las salidas de cada día de la semana; los festivos (4 y 11, ambos lunes) van aparte. Muestra: 2 lunes, 4 martes, 4 miércoles, 4 jueves, 5 viernes, 5 sábados, 4 domingos y 2 festivos. | Lunes y festivos tienen pocos días; sus resultados son menos robustos. |
 
 ## Operación y costos (sin combustible, según el PDF)
 | # | Supuesto | Justificación / fuente |
@@ -38,6 +38,13 @@ Cada fila dice de dónde sale el valor o por qué se asume. Las filas marcadas *
 | E1 | Lluvia: tiempos de recorrido +20 % y +40 %. | Niveles indicados en el PDF del parcial. |
 | E2 | Estación cerrada: una estación de alta demanda (Ricaurte o Paloquemao). | SENA ya es el cierre real de la base; el estrés cierra otra para ver cambios en la decisión. |
 | E3 | **PROVISIONAL.** Con una estación cerrada, sus viajes se reparten mitad y mitad entre la estación anterior y la siguiente. La caminata se cuenta a 4,5 km/h sobre la distancia media a esas vecinas. Los buses pasan sin parar. | Velocidad típica de caminata urbana. No se modela el transbordo con otras troncales (en Ricaurte, con Américas), así que el impacto del cierre de Ricaurte queda subestimado. |
+
+## Simulación (secciones 12 y 13)
+| # | Supuesto | Justificación / fuente |
+|---|---|---|
+| M1 | Simulación de paso fijo (15 s). Los pasajeros llegan de forma continua según la matriz OD y hacen fila por destino. Suben al primer bus que pare en su destino (primero en llegar, primero en subir) hasta llenar la capacidad Q. Tiempo de parada fijo τ. | Simplificación estándar de corredor BRT. No modela la elección del pasajero entre corriente y expreso ni los tiempos de parada que crecen con el número de pasajeros. |
+| M2 | Para comparar días se usa el plan de día hábil de cada franja (Bloque A) en todos los tipos de día. | Los fines de semana TransMilenio reduce el servicio, así que la simulación es optimista para sábado y domingo. Se complementa con el costo de operación por pasajero. |
+| M3 | Con lluvia y "misma flota", el intervalo entre buses se alarga en la misma proporción que el ciclo del servicio. | Con flota fija, un ciclo más largo implica menos buses por hora. |
 
 ## Fuera de alcance (según el PDF)
 Combustible y densidad poblacional no se modelan.

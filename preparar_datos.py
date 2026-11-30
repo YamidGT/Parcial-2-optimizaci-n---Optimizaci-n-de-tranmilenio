@@ -86,6 +86,45 @@ def hora_pico(serie):
     return mejor, inicio
 
 
+def calcular_participacion_sena():
+    """Participacion historica de SENA en las salidas de su zona (S2b).
+
+    SENA esta cerrada en noviembre de 2024. En noviembre de 2023 operaba: para cada
+    intervalo de 15 min (dia habil) se calcula SENA / (SENA + Santa Isabel + Calle 30 Sur).
+    Se guarda en datos/sena_participacion.csv para el escenario con SENA abierta.
+    """
+    archivo = BASE / "salidas" / "salidas_troncal_nov2023.csv"
+    if not archivo.exists():
+        print("No esta salidas_troncal_nov2023.csv: se omite el escenario con SENA")
+        return
+    no_habiles = {4, 5, 6, 11, 12, 13, 18, 19, 25, 26}   # fines de semana y festivos 6 y 13
+    habiles = [i for i, d in zip(range(5, 36), range(1, 32)) if d <= 30 and d not in no_habiles]
+    zona = {"07009": defaultdict(float), "07113": defaultdict(float), "07008": defaultdict(float)}
+    with open(archivo, encoding="cp1252", newline="") as fh:
+        for r in list(csv.reader(fh, delimiter=";"))[1:]:
+            if len(r) < 36 or not r[1]:
+                continue
+            codigo = r[1].split(")")[0].strip("( ")
+            if codigo not in zona:
+                continue
+            for i in habiles:
+                v = r[i].strip()
+                if v.replace(".", "", 1).isdigit():
+                    zona[codigo][r[4]] += float(v) / len(habiles)
+    horas = sorted(set(zona["07009"]) | set(zona["07113"]) | set(zona["07008"]))
+    tot_sena = sum(zona["07009"].values())
+    tot_zona = tot_sena + sum(zona["07113"].values()) + sum(zona["07008"].values())
+    general = tot_sena / tot_zona
+    with open(BASE / "sena_participacion.csv", "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["intervalo", "participacion"])
+        for h in horas:
+            total = zona["07009"][h] + zona["07113"][h] + zona["07008"][h]
+            w.writerow([h, round(zona["07009"][h] / total, 4) if total >= 20 else round(general, 4)])
+    print(f"SENA: {tot_sena:,.0f} salidas por dia habil en nov 2023 "
+          f"({general:.1%} de su zona con Santa Isabel y Calle 30 Sur)")
+
+
 def main():
     est = cargar_estaciones()
     dem = cargar_demanda()
@@ -130,3 +169,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    calcular_participacion_sena()
