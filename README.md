@@ -6,17 +6,19 @@ Parcial 2 aplicado de Optimización (Universidad Nacional de Colombia, 2026), Es
 | Bloque | Modelo | Herramienta |
 |---|---|---|
 | A | MILP de selección de servicios, paradas y frecuencias; ruta más corta con Dijkstra y A\* | PuLP + HiGHS |
-| B | Frecuencia óptima no lineal con espera y hacinamiento; condiciones KKT | KKT a mano y `scipy.optimize.minimize` (SLSQP) |
+| B | Frecuencia óptima no lineal con espera y hacinamiento; KKT y Hessiana (convexidad) | KKT a mano, `scipy.optimize.minimize` (SLSQP), descenso de gradiente y Newton |
 | C | Simulated Annealing contra el MILP exacto; frontera de Pareto por ε-restricción | Python + PuLP |
 | Sensibilidad | Lluvia +20 % y +40 %, estación cerrada (Ricaurte, Paloquemao), Pareto con lluvia | – |
 | Franjas y días | Franjas pico 06–08, 12–14 y 18–20; mejor día de la semana por ruta y franja | Simulación de eventos discretos |
 | Simulación visual | Animación de los buses y las filas en el corredor, seco vs lluvia | matplotlib (animación en el notebook) |
+| Estación cerrada | Dos casos: sin SENA (actual) y con SENA reabierta | – |
+| Parámetros | Sensibilidad de los parámetros sin dato público (c, τ, β) y de v y κ | – |
 
 ## Estructura
 - `preparar_datos.py`: arma la red NQS (27 estaciones) y la demanda a partir de los datos abiertos.
 - `nqs_modelo.py`: todos los modelos (matriz OD por franja, MILP, Dijkstra/A\*, KKT, SA, Pareto, sensibilidad, demanda por día, simulación y animación).
 - `parcial2_nqs.ipynb`: notebook que corre de principio a fin, con la formulación de cada bloque.
-- `supuestos.md`: supuestos con su justificación y fuente. Los marcados PROVISIONAL deben validarse.
+- `supuestos.md`: supuestos con su justificación y fuente. **Respaldado** = hay fuente; **PROVISIONAL** = sin dato público, sometido a sensibilidad (sección 15 del notebook).
 - `datos/`: datos abiertos descargados (estaciones, trazados, rutas, salidas por estación, flota, informe de oferta y demanda), más la red procesada.
 - `documento/`: avance del Bloque A y resumen del proyecto (Word).
 

@@ -1165,3 +1165,79 @@ def animar_simulaciones(red: Red, simulaciones: list, titulos: list, lluvia: lis
     anim = animation.FuncAnimation(fig, dibujar, frames=cuadros, interval=intervalo_ms, blit=False)
     plt.close(fig)
     return anim
+
+
+# ------------------------------------------------- Bloque B: Hessiana y metodos numericos
+def gradiente_hessiana(f, T, D, H, L, lam=0.0, kappa=None):
+    """Gradiente y diagonal de la Hessiana del Lagrangiano Z(f) + lambda sum T f.
+
+    dZ/df_s     = (c + lambda) T_s - v D_s/(2 f_s^2) - 2 v kappa H_s L_s^2/(Q^2 f_s^3)
+    d2Z/df_s^2  = v D_s/f_s^3 + 6 v kappa H_s L_s^2/(Q^2 f_s^4)   (> 0)
+    d2Z/df_s df_r = 0 para s != r: la Hessiana es diagonal y definida positiva.
+    """
+    kappa = PARAMS["kappa"] if kappa is None else kappa
+    v, Q = PARAMS["v_tiempo_h"], PARAMS["Q"]
+    g = _derivada(f, T, D, H, L, kappa, lam)
+    h = v * D / f ** 3 + 6 * v * kappa * H * L ** 2 / (Q ** 2 * f ** 4)
+    return g, h
+
+
+def _lagrangiano(f, T, D, H, L, lam, kappa):
+    return sum(_costos(f, T, D, H, L, kappa)) + lam * float((f * T).sum())
+
+
+def descenso_gradiente(T, D, H, L, lam=0.0, kappa=None, f0=None, iteraciones=20000, tol=1e-9):
+    """Descenso de gradiente proyectado sobre f >= L/Q con paso fijo 1/M.
+
+    M es la mayor curvatura en la region factible (la Hessiana decrece con f, asi que su
+    maximo esta en f = L/Q): con ese paso el metodo converge para esta funcion convexa.
+    Devuelve (f, historia del Lagrangiano por iteracion).
+    """
+    kappa = PARAMS["kappa"] if kappa is None else kappa
+    fmin = L / PARAMS["Q"]
+    f = fmin * 1.5 if f0 is None else np.maximum(np.array(f0, dtype=float), fmin)
+    _, h_max = gradiente_hessiana(fmin, T, D, H, L, lam, kappa)
+    paso = 1.0 / h_max.max()
+    historia = [_lagrangiano(f, T, D, H, L, lam, kappa)]
+    for _ in range(iteraciones):
+        g, _ = gradiente_hessiana(f, T, D, H, L, lam, kappa)
+        nuevo = np.maximum(f - paso * g, fmin)
+        if np.abs(nuevo - f).max() < tol:
+            f = nuevo
+            break
+        f = nuevo
+        historia.append(_lagrangiano(f, T, D, H, L, lam, kappa))
+    return f, historia
+
+
+def metodo_newton(T, D, H, L, lam=0.0, kappa=None, f0=None, iteraciones=100, tol=1e-12):
+    """Metodo de Newton proyectado: f <- max(f - g/h, L/Q). Como la Hessiana es diagonal,
+    cada servicio se actualiza con su propia curvatura. Devuelve (f, historia)."""
+    kappa = PARAMS["kappa"] if kappa is None else kappa
+    fmin = L / PARAMS["Q"]
+    f = fmin * 1.5 if f0 is None else np.maximum(np.array(f0, dtype=float), fmin)
+    historia = [_lagrangiano(f, T, D, H, L, lam, kappa)]
+    for _ in range(iteraciones):
+        g, h = gradiente_hessiana(f, T, D, H, L, lam, kappa)
+        nuevo = np.maximum(f - g / h, fmin)
+        if np.abs(nuevo - f).max() < tol:
+            f = nuevo
+            break
+        f = nuevo
+        historia.append(_lagrangiano(f, T, D, H, L, lam, kappa))
+    return f, historia
+
+
+# ------------------------------------------------- Sensibilidad de parametros
+from contextlib import contextmanager
+
+
+@contextmanager
+def parametros(**cambios):
+    """Cambia temporalmente valores de PARAMS (ej. with parametros(c_bus_h=400_000): ...)."""
+    previos = {k: PARAMS[k] for k in cambios}
+    PARAMS.update(cambios)
+    try:
+        yield
+    finally:
+        PARAMS.update(previos)
