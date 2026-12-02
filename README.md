@@ -20,7 +20,7 @@ Parcial 2 aplicado de Optimización (Universidad Nacional de Colombia, 2026), Es
 - `parcial2_nqs.ipynb`: notebook que corre de principio a fin, con la formulación de cada bloque.
 - `supuestos.md`: supuestos con su justificación y fuente. **Respaldado** = hay fuente; **PROVISIONAL** = sin dato público, sometido a sensibilidad (sección 15 del notebook).
 - `datos/`: datos abiertos descargados (estaciones, trazados, rutas, salidas por estación, flota, informe de oferta y demanda), más la red procesada.
-- `documento/`: avance del Bloque A y resumen del proyecto (Word).
+- `documento/`: informe del parcial (`Informe_Parcial2_NQS.docx`, 10 páginas más anexos, organizado por las unidades del curso), resumen del proyecto y avance del Bloque A.
 
 ## Cómo ejecutar
 **En Google Colab:** abrir [el notebook en Colab](https://colab.research.google.com/github/YamidGT/Parcial-2-optimizaci-n---Optimizaci-n-de-tranmilenio/blob/main/parcial2_nqs.ipynb) y usar *Entorno de ejecución → Ejecutar todo*. La primera celda de código clona este repositorio, instala las dependencias y prepara los datos. Para solo ver los resultados no hace falta ejecutar: el notebook está guardado con sus salidas.
